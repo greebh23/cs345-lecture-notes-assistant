@@ -1,4 +1,27 @@
 import os
+import logging
+
+from dotenv import load_dotenv
+load_dotenv()
+
+# Get credentials from Azure Key Vault
+from keyvault_config import load_keyvault_secrets
+load_keyvault_secrets()
+
+# Disable Azure VM and App Service resource detection.
+os.environ["OTEL_EXPERIMENTAL_RESOURCE_DETECTORS"] = "otel"
+
+# Disable Azure Monitor Statsbeat metadata requests.
+os.environ["APPLICATIONINSIGHTS_STATSBEAT_DISABLED_ALL"] = "true"
+
+# Disable automatic OpenTelemetry logging instrumentation.
+os.environ["OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED"] = "false"
+
+from telemetry import init_telemetry
+init_telemetry() # initialize before Flask or any Azure SDK imports
+
+from summarize import analyze_lecture
+
 import json
 import tempfile
 import threading
@@ -6,19 +29,78 @@ import wave
 import subprocess
 import requests
 import re
+import base64
+import time
+import statistics
 
-from flask import Flask, request, jsonify
-from dotenv import load_dotenv
+# Remove OpenTelemetry logging handlers to prevent
+# background-thread creation during Python shutdown.
+root_logger = logging.getLogger()
+
+for handler in root_logger.handlers[:]:
+
+    if handler.__class__.__module__.startswith(
+        "opentelemetry.instrumentation.logging"
+    ):
+
+        root_logger.removeHandler(handler)
+
+        # Prevent logging.shutdown() from flushing this handler again.
+        for handler_ref in logging._handlerList[:]:
+            if handler_ref() is handler:
+                logging._removeHandlerRef(handler_ref)
+
+
+
+
+from opentelemetry import metrics, trace
+from opentelemetry.trace import Status, StatusCode
+
+from flask import Flask, request, jsonify, render_template
 import azure.cognitiveservices.speech as speechsdk
-
 
 # --------------------------------------------------
 # 1. ENVIRONMENT CONFIGURATION
 # --------------------------------------------------
-
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app = Flask(__name__)
+
+# --------------------------------------------------
+# PART G: APPLICATION INSIGHTS TELEMETRY
+# --------------------------------------------------
+
+meter = metrics.get_meter("lecture-notes-assistant")
+
+# STT metrics
+stt_confidence_gauge = meter.create_gauge("stt_confidence")
+stt_duration_gauge = meter.create_gauge("stt_duration_seconds")
+stt_word_count_gauge = meter.create_gauge("stt_word_count")
+
+# Language metrics
+entity_count_gauge = meter.create_gauge("language_entity_count")
+keyphrase_count_gauge = meter.create_gauge("language_keyphrase_count")
+sentiment_gauge = meter.create_gauge("language_sentiment")
+
+# TTS metrics
+tts_char_count_gauge = meter.create_gauge("tts_char_count")
+
+# Pipeline stage latency histograms
+stage_stt_hist = meter.create_histogram("stage_stt_ms")
+stage_language_hist = meter.create_histogram("stage_language_ms")
+stage_tts_hist = meter.create_histogram("stage_tts_ms")
+
+# YOUR PROJECT'S DOMAIN METRIC
+key_terms_per_minute_gauge = meter.create_gauge(
+    "key_terms_per_minute"
+)
+
+# Distributed tracing
+tracer = trace.get_tracer("lecture-notes-assistant")
+
+# In-memory session history
+session_log = []
+
 
 # Maximum upload size: 25 MB
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
@@ -34,6 +116,217 @@ ALLOWED_EXTENSIONS = {
     "opus", "m4a", "aac"
 }
 
+
+# --------------------------------------------------
+# PART G: TELEMETRY HELPER FUNCTIONS
+# --------------------------------------------------
+
+def timed_stage(fn, *args, **kwargs):
+    """Measure the execution time of an AI pipeline stage."""
+
+    start = time.perf_counter()
+
+    result = fn(*args, **kwargs)
+
+    elapsed_ms = (time.perf_counter() - start) * 1000
+
+    return result, elapsed_ms
+
+
+def emit_pipeline_metrics(
+    stt_result,
+    language_result,
+    tts_result,
+    stage_timings,
+    audio_format,
+    key_term_count
+):
+    """Record all Part G metrics and the project domain metric."""
+
+    attrs = {
+        "audio_format": audio_format,
+        "language": stt_result["language"]
+    }
+
+    # STT metrics
+    confidence = stt_result["confidence"]
+
+    # Confidence can be None if Azure does not return it.
+    if confidence is not None:
+        stt_confidence_gauge.set(confidence, attributes=attrs)
+
+    stt_duration_gauge.set(
+        stt_result["duration_seconds"],
+        attributes=attrs
+    )
+
+    stt_word_count_gauge.set(
+        len(stt_result["transcript"].split()),
+        attributes=attrs
+    )
+
+    # Language metrics
+    entity_count_gauge.set(
+        len(language_result["entities"]),
+        attributes=attrs
+    )
+
+    keyphrase_count_gauge.set(
+        len(language_result["key_phrases"]),
+        attributes=attrs
+    )
+
+    sentiment_map = {
+        "positive": 1.0,
+        "neutral": 0.0,
+        "negative": -1.0
+    }
+
+    sentiment_label = language_result["sentiment"]["label"]
+
+    sentiment_gauge.set(
+        sentiment_map.get(sentiment_label, 0.0),
+        attributes=attrs
+    )
+
+    # TTS metrics
+    tts_char_count_gauge.set(
+        tts_result["char_count"],
+        attributes=attrs
+    )
+
+    # Stage latency metrics
+    stage_stt_hist.record(
+        stage_timings["stt_ms"],
+        attributes=attrs
+    )
+
+    stage_language_hist.record(
+        stage_timings["language_ms"],
+        attributes=attrs
+    )
+
+    stage_tts_hist.record(
+        stage_timings["tts_ms"],
+        attributes=attrs
+    )
+
+    # YOUR PROJECT'S DOMAIN METRIC
+    duration_minutes = (
+        stt_result["duration_seconds"] / 60
+    )
+
+    key_terms_per_minute = (
+        key_term_count / duration_minutes
+        if duration_minutes > 0 else 0
+    )
+
+    key_terms_per_minute_gauge.set(
+        key_terms_per_minute,
+        attributes=attrs
+    )
+
+
+def emit_pipeline_event(
+    stt_result,
+    lang_result,
+    audio_format,
+    success=True,
+    error_stage=None,
+    error_msg=None
+):
+    """Attach pipeline outcome information to the current span."""
+
+    span = trace.get_current_span()
+
+    if not span.is_recording():
+        return
+
+    if success:
+
+        span.set_attribute(
+            "event.name",
+            "pipeline_completed"
+        )
+
+        span.set_attribute(
+            "stt.confidence",
+            stt_result["confidence"]
+            if stt_result["confidence"] is not None
+            else -1.0
+        )
+
+        span.set_attribute(
+            "stt.language",
+            stt_result["language"]
+        )
+
+        span.set_attribute(
+            "entities.count",
+            len(lang_result["entities"])
+        )
+
+        span.set_attribute(
+            "sentiment",
+            lang_result["sentiment"]["label"]
+        )
+
+        span.set_attribute(
+            "audio.format",
+            audio_format
+        )
+
+    else:
+
+        span.set_attribute(
+            "event.name",
+            "pipeline_error"
+        )
+
+        span.set_attribute(
+            "error.stage",
+            error_stage or "unknown"
+        )
+
+        span.set_attribute(
+            "error.message",
+            error_msg or "Unknown error"
+        )
+
+        span.record_exception(
+            Exception(error_msg or "Unknown error")
+        )
+
+
+def log_pipeline_call(
+    stt_result,
+    lang_result,
+    timings,
+    key_term_count,
+    key_terms_per_minute
+):
+    """Save pipeline results in the in-memory session log."""
+
+    session_log.append({
+        "confidence": stt_result["confidence"],
+        "language": stt_result["language"],
+        "entity_count": len(lang_result["entities"]),
+        "keyphrase_count": len(lang_result["key_phrases"]),
+        "key_term_count": key_term_count,
+        "key_terms_per_minute": key_terms_per_minute,
+        "sentiment": lang_result["sentiment"]["label"],
+        "stt_ms": timings["stt_ms"],
+        "language_ms": timings["language_ms"],
+        "tts_ms": timings["tts_ms"]
+    })
+
+# --------------------------------------------------
+# HOME PAGE
+# --------------------------------------------------
+
+@app.route("/")
+def home():
+    return render_template("index.html")
 
 # --------------------------------------------------
 # 2. FFmpeg AVAILABILITY CHECK
@@ -256,8 +549,6 @@ def transcribe_audio(audio_path):
 
     # Session completion callback
     def session_stopped_callback(evt):
-
-        print("Speech recognition session completed.")
         done.set()
 
     recognizer.recognized.connect(recognized_callback)
@@ -312,6 +603,95 @@ def transcribe_audio(audio_path):
         "confidence": confidence,
         "words": words
     }
+
+
+# --------------------------------------------------
+# 6. AZURE NEURAL TEXT-TO-SPEECH
+# --------------------------------------------------
+
+def synthesize_summary_audio(summary):
+    """
+    Convert a lecture summary into MP3 audio
+    using Azure Neural Text-to-Speech.
+    """
+
+    if not SPEECH_KEY or not SPEECH_REGION:
+        raise RuntimeError(
+            "Azure Speech credentials are missing."
+        )
+
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError(
+            "A valid summary is required for audio synthesis."
+        )
+
+    # Configure Azure Speech
+    speech_config = speechsdk.SpeechConfig(
+        subscription=SPEECH_KEY,
+        region=SPEECH_REGION
+    )
+
+    # Select a Neural TTS voice
+    speech_config.speech_synthesis_voice_name = (
+        "en-US-JennyNeural"
+    )
+
+    # Configure MP3 output format
+    speech_config.set_speech_synthesis_output_format(
+        speechsdk.SpeechSynthesisOutputFormat
+        .Audio16Khz32KBitRateMonoMp3
+    )
+
+    # No speaker output required
+    synthesizer = speechsdk.SpeechSynthesizer(
+        speech_config=speech_config,
+        audio_config=None
+    )
+
+    # Generate speech
+    result = synthesizer.speak_text_async(
+        summary.strip()
+    ).get()
+
+    # Check synthesis result
+    if result.reason == (
+        speechsdk.ResultReason.SynthesizingAudioCompleted
+    ):
+
+        audio_bytes = result.audio_data
+
+        if not audio_bytes:
+            raise RuntimeError(
+                "Azure TTS returned empty audio."
+            )
+
+        # Encode MP3 audio as Base64
+        audio_base64 = base64.b64encode(
+            audio_bytes
+        ).decode("utf-8")
+
+        return {
+            "audio_base64": audio_base64,
+            "mime_type": "audio/mpeg",
+            "format": "MP3",
+            "voice": "en-US-JennyNeural"
+        }
+
+    elif result.reason == (
+        speechsdk.ResultReason.Canceled
+    ):
+
+        cancellation = result.cancellation_details
+
+        raise RuntimeError(
+            "Azure Neural TTS failed: "
+            + str(cancellation.error_details)
+        )
+
+    else:
+        raise RuntimeError(
+            "Azure Neural TTS could not generate audio."
+        )
 
 
 # --------------------------------------------------
@@ -457,6 +837,78 @@ def analyze_transcript(text):
     }
 
 
+def generate_analysis_summary(analysis):
+    """
+    Generate a human-readable summary from Azure AI Language
+    analysis results.
+
+    Includes:
+    - Key phrase count and topics
+    - Overall sentiment
+    - Named entity type counts
+    """
+
+    # 1. Extract key phrases
+    key_phrases = analysis.get("key_phrases", [])
+    phrase_count = len(key_phrases)
+
+    if key_phrases:
+        topics = ", ".join(key_phrases)
+    else:
+        topics = "no key topics identified"
+
+    # 2. Extract sentiment
+    sentiment = analysis.get("sentiment", {})
+    sentiment_label = sentiment.get("label", "unknown")
+
+    if sentiment_label:
+        sentiment_label = sentiment_label.lower()
+
+    # 3. Count named entity types
+    entities = analysis.get("entities", [])
+
+    entity_counts = {}
+
+    for entity in entities:
+        category = entity.get("category", "Other")
+
+        entity_counts[category] = (
+            entity_counts.get(category, 0) + 1
+        )
+
+    # Format entity summary
+    if entity_counts:
+
+        entity_summary = []
+
+        for category, count in entity_counts.items():
+
+            entity_type = category.lower()
+
+            if count == 1:
+                entity_summary.append(
+                    f"{count} {entity_type}"
+                )
+            else:
+                entity_summary.append(
+                    f"{count} {entity_type} entities"
+                )
+
+        entity_description = ", ".join(entity_summary)
+
+    else:
+        entity_description = "no named entities detected"
+
+    # 4. Construct human-readable summary
+    summary = (
+        f"Your lecture mentions {phrase_count} key topics: "
+        f"{topics}. "
+        f"The overall tone is {sentiment_label}. "
+        f"I detected {entity_description}."
+    )
+
+    return summary
+
 
 # --------------------------------------------------
 # 8. LECTURE STUDY MATERIAL GENERATION
@@ -587,31 +1039,90 @@ def generate_quiz_questions(text, key_phrases):
     return questions
 
 
+def generate_lecture_summary(text, analysis):
+    """
+    Generate a short written summary using the most
+    relevant sentences from the lecture transcript.
+
+    This is an extractive summary, meaning it selects
+    important sentences from the original transcript.
+    """
+
+    sentences = get_sentences(text)
+    key_phrases = analysis.get("key_phrases", [])
+
+    if not sentences:
+        return "No lecture content was available to summarize."
+
+    if not key_phrases:
+        return " ".join(sentences[:3])
+
+    # Score each sentence based on how many key phrases it contains
+    scored_sentences = []
+
+    for index, sentence in enumerate(sentences):
+
+        score = sum(
+            1 for phrase in key_phrases
+            if phrase.lower() in sentence.lower()
+        )
+
+        scored_sentences.append({
+            "sentence": sentence,
+            "score": score,
+            "index": index
+        })
+
+    # Select the three most relevant sentences
+    top_sentences = sorted(
+        scored_sentences,
+        key=lambda item: (-item["score"], item["index"])
+    )[:3]
+
+    # Keep the original lecture order
+    top_sentences.sort(key=lambda item: item["index"])
+
+    summary = " ".join(
+        item["sentence"] for item in top_sentences
+    )
+
+    return summary
+
+
 def generate_study_materials(text, analysis):
     """
-    Generate all lecture study materials.
+    Generate all lecture study materials,
+    including a written lecture summary.
     """
 
     key_phrases = analysis.get("key_phrases", [])
 
+    # Part D: Written lecture summary
+    lecture_summary = generate_lecture_summary(
+        text, analysis
+    )
+
+    # Structured lecture notes
     structured_notes = generate_structured_notes(
         text, key_phrases
     )
 
+    # Key terms glossary
     glossary = generate_glossary(
         text, key_phrases
     )
 
+    # Three self-check quiz questions
     quiz_questions = generate_quiz_questions(
         text, key_phrases
     )
 
     return {
+        "lecture_summary": lecture_summary,
         "structured_notes": structured_notes,
         "glossary": glossary,
         "quiz_questions": quiz_questions
     }
-
 
 # --------------------------------------------------
 # 8. POST /ANALYZE ENDPOINT
@@ -768,151 +1279,466 @@ def transcribe():
 
 # --------------------------------------------------
 # 10. POST /PROCESS COMBINED PIPELINE
+# PART G: FULL OBSERVABILITY
 # --------------------------------------------------
 
 @app.route("/process", methods=["POST"])
 def process():
 
-    if "audio" not in request.files:
-        return jsonify({
-            "error": "Please upload an audio file."
-        }), 400
-
-    audio_file = request.files["audio"]
-
-    if not audio_file.filename:
-        return jsonify({
-            "error": "No audio file selected."
-        }), 400
-
-    extension = audio_file.filename.rsplit(".", 1)[-1].lower()
-
-    if extension not in ALLOWED_EXTENSIONS:
-        return jsonify({
-            "error": "Unsupported audio format."
-        }), 415
-
     temp_path = None
     converted_path = None
 
-    try:
+    audio_format = "unknown"
+    error_stage = "upload"
 
-        # Stage 1: Save uploaded audio
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix="." + extension
-        ) as temp_file:
+    with tracer.start_as_current_span(
+        "pipeline.process"
+    ) as root_span:
 
-            temp_path = temp_file.name
-            audio_file.save(temp_path)
+        try:
 
-        if os.path.getsize(temp_path) == 0:
-            raise ValueError("Uploaded audio is empty.")
+            # Validate uploaded audio
+            if "audio" not in request.files:
+                return jsonify({
+                    "error": "Please upload an audio file."
+                }), 400
 
-        # Stage 2: Convert audio
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=".wav"
-        ) as wav_file:
+            audio_file = request.files["audio"]
 
-            converted_path = wav_file.name
+            if not audio_file.filename:
+                return jsonify({
+                    "error": "No audio file selected."
+                }), 400
 
-        convert_to_wav(temp_path, converted_path)
+            extension = audio_file.filename.rsplit(
+                ".", 1
+            )[-1].lower()
 
-        # Stage 3: Speech transcription
-        transcription = transcribe_audio(converted_path)
+            audio_format = extension
 
-        transcript = transcription["transcript"]
+            root_span.set_attribute(
+                "audio.format", audio_format
+            )
 
-        # Stage 4: Language analysis
-        analysis = analyze_transcript(transcript)
+            if extension not in ALLOWED_EXTENSIONS:
+                return jsonify({
+                    "error": "Unsupported audio format."
+                }), 415
 
-        # Stage 5: Generate lecture study materials
-        study_materials = generate_study_materials(
-           transcript,
-           analysis
-        )
+            # Stage 1: Save and convert audio
+            error_stage = "audio_conversion"
 
-        # Stage 6: Calculate domain metric
-        duration_minutes = (
-            transcription["duration_seconds"] / 60
-        )
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix="." + extension
+            ) as temp_file:
 
-        unique_terms = len(study_materials["glossary"])
+                temp_path = temp_file.name
+                audio_file.save(temp_path)
 
-        key_terms_per_minute = (
-            round(unique_terms / duration_minutes, 2)
-            if duration_minutes > 0 else 0
-        )
+            if os.path.getsize(temp_path) == 0:
+                raise ValueError("Uploaded audio is empty.")
 
-        # Stage 7: Return complete pipeline
-        return jsonify({
-            "transcription": transcription,
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".wav"
+            ) as wav_file:
 
-            "analysis": analysis,
+                converted_path = wav_file.name
 
-            "study_materials": study_materials,
+            convert_to_wav(
+                temp_path,
+                converted_path
+            )
 
-            "metrics": {
-                "unique_key_terms": unique_terms,
-                "audio_duration_minutes": round(
-                    duration_minutes, 2
-                ),
-                "key_terms_per_minute": key_terms_per_minute
+            # ----------------------------------
+            # STAGE 2: SPEECH TO TEXT
+            # ----------------------------------
+
+            error_stage = "speech_to_text"
+
+            with tracer.start_as_current_span(
+                "stage.speech_to_text"
+            ) as stt_span:
+
+                transcription, stt_ms = timed_stage(
+                    transcribe_audio,
+                    converted_path
+                )
+
+                stt_span.set_attribute(
+                    "stt.confidence",
+                    transcription["confidence"]
+                    if transcription["confidence"] is not None
+                    else -1.0
+                )
+
+                stt_span.set_attribute(
+                    "stt.word_count",
+                    len(transcription["transcript"].split())
+                )
+
+                stt_span.set_attribute(
+                    "duration_ms",
+                    stt_ms
+                )
+
+            transcript = transcription["transcript"]
+            # ----------------------------------
+            # AZURE LECTURE SUMMARIZATION
+            # ----------------------------------
+            lecture_analysis = analyze_lecture(transcript)
+            azure_summary = lecture_analysis["summary"]
+            action_items = lecture_analysis["action_items"]
+
+            # ----------------------------------
+            # STAGE 3: LANGUAGE ANALYSIS
+            # ----------------------------------
+
+            error_stage = "language_analysis"
+
+            with tracer.start_as_current_span(
+                "stage.language_analysis"
+            ) as lang_span:
+
+                analysis, lang_ms = timed_stage(
+                    analyze_transcript,
+                    transcript
+                )
+
+                lang_span.set_attribute(
+                    "entity_count",
+                    len(analysis["entities"])
+                )
+
+                lang_span.set_attribute(
+                    "sentiment",
+                    analysis["sentiment"]["label"]
+                )
+
+                lang_span.set_attribute(
+                    "keyphrase_count",
+                    len(analysis["key_phrases"])
+                )
+
+                lang_span.set_attribute(
+                    "duration_ms",
+                    lang_ms
+                )
+
+            # ----------------------------------
+            # STAGE 4: GENERATE SUMMARY AND
+            # STUDY MATERIALS
+            # ----------------------------------
+
+            summary = generate_analysis_summary(
+                analysis
+            )
+
+            study_materials = generate_study_materials(
+                transcript,
+                analysis
+            )
+
+            # ----------------------------------
+            # STAGE 5: TEXT TO SPEECH
+            # ----------------------------------
+
+            error_stage = "text_to_speech"
+
+            with tracer.start_as_current_span(
+                "stage.text_to_speech"
+            ) as tts_span:
+
+                summary_audio, tts_ms = timed_stage(
+                    synthesize_summary_audio,
+                    summary
+                )
+
+                tts_span.set_attribute(
+                    "char_count",
+                    len(summary)
+                )
+
+                tts_span.set_attribute(
+                    "duration_ms",
+                    tts_ms
+                )
+
+            # ----------------------------------
+            # STAGE 6: CALCULATE DOMAIN METRIC
+            # ----------------------------------
+
+            duration_minutes = (
+                transcription["duration_seconds"] / 60
+            )
+
+            unique_terms = len(
+                study_materials["glossary"]
+            )
+
+            key_terms_per_minute = (
+                round(unique_terms / duration_minutes, 2)
+                if duration_minutes > 0 else 0
+            )
+
+            # ----------------------------------
+            # STAGE 7: COLLECT TIMINGS
+            # ----------------------------------
+
+            timings = {
+                "stt_ms": stt_ms,
+                "language_ms": lang_ms,
+                "tts_ms": tts_ms
             }
 
+            # ----------------------------------
+            # STAGE 8: EMIT ALL METRICS
+            # ----------------------------------
+
+            emit_pipeline_metrics(
+                transcription,
+                analysis,
+                {
+                    "char_count": len(summary)
+                },
+                timings,
+                audio_format,
+                unique_terms
+            )
+
+            # ----------------------------------
+            # STAGE 9: RECORD PIPELINE EVENT
+            # ----------------------------------
+
+            emit_pipeline_event(
+                transcription,
+                analysis,
+                audio_format
+            )
+
+            # ----------------------------------
+            # STAGE 10: SAVE SESSION METRICS
+            # ----------------------------------
+
+            log_pipeline_call(
+                transcription,
+                analysis,
+                timings,
+                unique_terms,
+                key_terms_per_minute
+            )
+
+            
+            # ----------------------------------
+            # STAGE 11: RETURN COMPLETE PIPELINE
+            # ----------------------------------
+
+            return jsonify({
+
+                "transcription": transcription,
+
+                "analysis": analysis,
+
+                "summary": summary,
+
+                "summary_audio": summary_audio,
+                "azure_summary": azure_summary,
+                "action_items": action_items,
+                "study_materials": study_materials,
+                "metrics": {
+                    "unique_key_terms": unique_terms,
+
+                    "audio_duration_minutes": round(
+                        duration_minutes, 2
+                    ),
+
+                    "key_terms_per_minute": key_terms_per_minute,
+
+                    "stt_ms": round(stt_ms, 2),
+
+                    "language_ms": round(lang_ms, 2),
+
+                    "tts_ms": round(tts_ms, 2)
+                }
+
+            }), 200
+
+        except TimeoutError as error:
+
+            emit_pipeline_event(
+                {}, {},
+                audio_format,
+                success=False,
+                error_stage=error_stage,
+                error_msg=str(error)
+            )
+
+            root_span.set_status(
+                Status(StatusCode.ERROR, str(error))
+            )
+
+            return jsonify({
+                "error": str(error)
+            }), 504
+
+        except ValueError as error:
+
+            emit_pipeline_event(
+                {}, {},
+                audio_format,
+                success=False,
+                error_stage=error_stage,
+                error_msg=str(error)
+            )
+
+            root_span.set_status(
+                Status(StatusCode.ERROR, str(error))
+            )
+
+            return jsonify({
+                "error": str(error)
+            }), 422
+
+        except requests.RequestException as error:
+
+            emit_pipeline_event(
+                {}, {},
+                audio_format,
+                success=False,
+                error_stage=error_stage,
+                error_msg=str(error)
+            )
+
+            root_span.set_status(
+                Status(StatusCode.ERROR, str(error))
+            )
+
+            print("Azure connection error:", str(error))
+
+            return jsonify({
+                "error": "Could not connect to Azure AI Language."
+            }), 502
+
+        except Exception as error:
+
+            emit_pipeline_event(
+                {}, {},
+                audio_format,
+                success=False,
+                error_stage=error_stage,
+                error_msg=str(error)
+            )
+
+            root_span.set_status(
+                Status(StatusCode.ERROR, str(error))
+            )
+
+            print("Unexpected pipeline error:", str(error))
+
+            return jsonify({
+                "error": "An unexpected processing error occurred."
+            }), 500
+
+        finally:
+
+            # Remove temporary files
+            for path in [temp_path, converted_path]:
+
+                if path and os.path.exists(path):
+
+                    try:
+                        os.remove(path)
+
+                    except OSError as error:
+                        print(
+                            "Temporary file cleanup warning:",
+                            str(error)
+                        )
+
+# --------------------------------------------------
+# PART G: GET /TELEMETRY-SUMMARY
+# --------------------------------------------------
+
+@app.route("/telemetry-summary", methods=["GET"])
+def telemetry_summary():
+
+    if not session_log:
+        return jsonify({
+            "message": "No calls yet"
         }), 200
 
-    except TimeoutError as error:
+    # Collect confidence scores that are available
+    confidences = [
+        entry["confidence"]
+        for entry in session_log
+        if entry["confidence"] is not None
+    ]
 
-        return jsonify({
-            "error": str(error)
-        }), 504
+    # Calculate average and minimum confidence
+    avg_confidence = (
+        round(statistics.mean(confidences), 3)
+        if confidences else None
+    )
 
-    except ValueError as error:
+    min_confidence = (
+        round(min(confidences), 3)
+        if confidences else None
+    )
 
-        return jsonify({
-            "error": str(error)
-        }), 422
+    # Calculate 95th percentile STT latency
+    sorted_stt = sorted(
+        entry["stt_ms"]
+        for entry in session_log
+    )
 
-    except requests.RequestException as error:
+    p95_index = min(
+        int(len(sorted_stt) * 0.95),
+        len(sorted_stt) - 1
+    )
 
-        print("Azure connection error:", str(error))
+    p95_stt_ms = round(
+        sorted_stt[p95_index], 1
+    )
 
-        return jsonify({
-            "error": "Could not connect to Azure AI Language."
-        }), 502
+    # Calculate average domain metric
+    domain_values = [
+        entry["key_terms_per_minute"]
+        for entry in session_log
+    ]
 
-    except RuntimeError as error:
+    avg_domain_metric = round(
+        statistics.mean(domain_values), 2
+    )
 
-        print("Pipeline error:", str(error))
+    # Sentiment breakdown
+    sentiment_breakdown = {
+        sentiment: sum(
+            1 for entry in session_log
+            if entry["sentiment"] == sentiment
+        )
+        for sentiment in [
+            "positive", "neutral", "negative"
+        ]
+    }
 
-        return jsonify({
-            "error": "Audio processing pipeline failed. "
-                     "Check your Azure credentials and services."
-        }), 500
+    return jsonify({
 
-    except Exception as error:
+        "total_calls": len(session_log),
 
-        print("Unexpected pipeline error:", str(error))
+        "avg_confidence": avg_confidence,
 
-        return jsonify({
-            "error": "An unexpected processing error occurred."
-        }), 500
+        "min_confidence": min_confidence,
 
-    finally:
+        "p95_stt_ms": p95_stt_ms,
 
-        # Remove temporary files
-        for path in [temp_path, converted_path]:
+        "avg_key_terms_per_minute": avg_domain_metric,
 
-            if path and os.path.exists(path):
+        "sentiment_breakdown": sentiment_breakdown,
 
-                try:
-                    os.remove(path)
+        "calls": session_log[-10:]
 
-                except OSError as error:
-                    print("Temporary file cleanup warning:", str(error))
-
+    }), 200
 
 # --------------------------------------------------
 # 11. UPLOAD SIZE ERROR HANDLER
