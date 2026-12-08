@@ -21,7 +21,7 @@ Before running the application, make sure Python 3.10 or later, Git, and the Azu
 First, clone the project repository and navigate into the project folder.
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/greebh23/cs345-lecture-notes-assistant.git
 cd <repository-folder>
 ```
 
