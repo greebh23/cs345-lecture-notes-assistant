@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lecture Notes Analyzer</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #f4f6f9;
+            margin: 0;
+            padding: 30px;
+            color: #222;
+        }
+
+        .container {
+            max-width: 900px;
+            margin: auto;
+            background: white;
+            padding: 30px;
+            border-radius: 12px;
+        }
+
+        h1, h2 {
+            color: #263b60;
+        }
+
+        button {
+            padding: 11px 18px;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            background: #315b9a;
+            color: white;
+            margin: 5px;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .section {
+            margin: 25px 0;
+            padding: 20px;
+            background: #f8f9fb;
+            border-radius: 8px;
+        }
+
+        .tag {
+            display: inline-block;
+            background: #dce8fa;
+            color: #234b80;
+            padding: 7px 12px;
+            margin: 4px;
+            border-radius: 15px;
+        }
+
+        textarea {
+            width: 100%;
+            min-height: 120px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        th, td {
+            border: 1px solid #ddd;
+            padding: 10px;
+            text-align: left;
+        }
+
+        th {
+            background: #e9eef7;
+        }
+
+        .hidden {
+            display: none;
+        }
+
+        #status {
+            margin-top: 15px;
+            font-weight: bold;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h1>Lecture Notes Analyzer</h1>
+
+    <p>Record or upload a lecture to generate
+       a transcript and study materials.</p>
+
+    <!-- AUDIO RECORDING -->
+
+    <div class="section">
+
+        <h2>1. Record Audio</h2>
+
+        <button id="startBtn">Start Recording</button>
+
+        <button id="stopBtn" disabled>
+            Stop Recording
+        </button>
+
+        <p id="recordStatus">Not recording</p>
+
+        <audio id="preview" controls class="hidden"></audio>
+
+    </div>
+
+    <!-- FILE UPLOAD -->
+
+    <div class="section">
+
+        <h2>2. Upload Audio File</h2>
+
+        <input
+            type="file"
+            id="audioFile"
+            accept=".wav,.mp3,audio/wav,audio/mpeg"
+        >
+
+    </div>
+
+    <button id="submitBtn">
+        Submit for Analysis
+    </button>
+
+    <p id="status"></p>
+
+    <!-- RESULTS -->
+
+    <div id="results" class="hidden">
+
+        <div class="section">
+
+            <h2>3. Transcript</h2>
+
+            <p id="transcript"></p>
+
+        </div>
+
+        <div class="section">
+
+            <h2>4. Key Phrases</h2>
+
+            <div id="keyPhrases"></div>
+
+        </div>
+
+        <div class="section">
+
+            <h2>5. Named Entities</h2>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>Entity</th>
+                        <th>Category</th>
+                        <th>Confidence</th>
+                    </tr>
+                </thead>
+
+                <tbody id="entities"></tbody>
+            </table>
+
+        </div>
+
+        <div class="section">
+
+            <h2>6. Sentiment Analysis</h2>
+
+            <p id="sentiment"></p>
+
+            <p id="sentimentScores"></p>
+
+        </div>
+
+        <div class="section">
+
+            <h2>7. Analysis Summary</h2>
+
+            <p id="summary"></p>
+
+        </div>
+
+        <div class="section">
+
+            <h2>8. Lecture Summary</h2>
+
+            <p id="lectureSummary"></p>
+
+        </div>
+        <!-- AZURE LECTURE SUMMARY -->
+        <div class="section">
+            <h2>9. Azure Lecture Summary</h2>
+            <p id="azureSummary"></p>
+        </div>
+        <!-- ACTION ITEMS -->
+        <div class="section">
+            <h2>10. Action Items</h2>
+            <div id="actionItems"></div>
+        </div>
+        <div class="section">
+            <h2>11. Listen to Your Lecture Summary</h2>
+            <p>
+                Listen to an audio version of your lecture summary
+                generated using Azure Neural Text-to-Speech.
+            </p>
+            <audio
+                id="summaryAudio"
+                controls
+                preload="none"
+            >
+                Your browser does not support HTML5 audio.
+            </audio>
+            <p id="audioVoice" class="audio-info"></p>
+        </div>
+
+        <div class="section">
+
+            <h2>12. Structured Notes</h2>
+
+            <div id="notes"></div>
+
+        </div>
+
+        <div class="section">
+
+            <h2>13. Glossary</h2>
+
+            <div id="glossary"></div>
+
+        </div>
+
+        <div class="section">
+
+            <h2>14. Quiz Questions</h2>
+
+            <div id="quiz"></div>
+
+        </div>
+
+        <div class="section">
+
+            <h2>15. Processing Metrics</h2>
+
+            <p id="metrics"></p>
+
+        </div>
+
+    </div>
+
+</div>
+
+<script>
+
+    let mediaRecorder;
+    let recordedBlob = null;
+    let audioChunks = [];
+
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const submitBtn = document.getElementById("submitBtn");
+
+    const audioFile = document.getElementById("audioFile");
+
+    // --------------------------------
+    // AUDIO RECORDING
+    // --------------------------------
+
+    startBtn.onclick = async function() {
+
+        try {
+
+            const stream =
+                await navigator.mediaDevices.getUserMedia({
+                    audio: true
+                });
+
+            audioChunks = [];
+
+            mediaRecorder = new MediaRecorder(stream);
+
+            mediaRecorder.ondataavailable = function(event) {
+
+                if (event.data.size > 0) {
+                    audioChunks.push(event.data);
+                }
+
+            };
+
+            mediaRecorder.onstop = function() {
+
+                recordedBlob = new Blob(audioChunks, {
+                    type: mediaRecorder.mimeType
+                });
+
+                const audioURL = URL.createObjectURL(recordedBlob);
+
+                const preview = document.getElementById("preview");
+
+                preview.src = audioURL;
+                preview.classList.remove("hidden");
+
+                stream.getTracks().forEach(track => track.stop());
+
+                document.getElementById("recordStatus").textContent =
+                    "Recording completed.";
+
+            };
+
+            mediaRecorder.start();
+
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+
+            document.getElementById("recordStatus").textContent =
+                "Recording in progress...";
+
+        } catch(error) {
+
+            alert("Microphone access failed: " + error.message);
+
+        }
+
+    };
+
+
+    stopBtn.onclick = function() {
+
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+
+            mediaRecorder.stop();
+
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+
+        }
+
+    };
+
+
+    // --------------------------------
+    // SUBMIT AUDIO TO FLASK
+    // --------------------------------
+
+    submitBtn.onclick = async function() {
+
+        const file = audioFile.files[0];
+
+        if (!file && !recordedBlob) {
+
+            alert("Please record or upload an audio file.");
+            return;
+
+        }
+
+        const formData = new FormData();
+
+        if (file) {
+
+            formData.append("audio", file);
+
+        } else {
+
+            const extension =
+                recordedBlob.type.includes("webm") ? "webm" : "ogg";
+
+            formData.append(
+                "audio",
+                recordedBlob,
+                "recording." + extension
+            );
+
+        }
+
+        submitBtn.disabled = true;
+
+        document.getElementById("status").textContent =
+            "Processing audio. Please wait...";
+
+        try {
+
+            const response = await fetch("/process", {
+                method: "POST",
+                body: formData
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.error || "Processing failed.");
+            }
+
+            displayResults(data);
+
+            document.getElementById("status").textContent =
+                "Analysis completed successfully.";
+
+        } catch(error) {
+
+            document.getElementById("status").textContent =
+                "Error: " + error.message;
+
+        } finally {
+
+            submitBtn.disabled = false;
+
+        }
+
+    };
+
+
+    // --------------------------------
+    // DISPLAY RESULTS
+    // --------------------------------
+
+    function displayResults(data) {
+
+        document.getElementById("results").classList.remove("hidden");
+
+        const analysis = data.analysis;
+
+        document.getElementById("transcript").textContent =
+            data.transcription.transcript;
+
+        // Key phrases
+
+        const phraseContainer =
+            document.getElementById("keyPhrases");
+
+        phraseContainer.replaceChildren();
+
+        analysis.key_phrases.forEach(phrase => {
+
+            const tag = document.createElement("span");
+
+            tag.className = "tag";
+            tag.textContent = phrase;
+
+            phraseContainer.appendChild(tag);
+
+        });
+
+
+        // Named entities
+
+        const entityContainer =
+            document.getElementById("entities");
+
+        entityContainer.replaceChildren();
+
+        analysis.entities.forEach(entity => {
+
+            const row = document.createElement("tr");
+
+            [entity.text, entity.category, entity.confidence]
+                .forEach(value => {
+
+                    const cell = document.createElement("td");
+
+                    cell.textContent = value ?? "N/A";
+
+                    row.appendChild(cell);
+
+                });
+
+            entityContainer.appendChild(row);
+
+        });
+
+
+        // Sentiment
+
+        document.getElementById("sentiment").textContent =
+            "Overall sentiment: " + analysis.sentiment.label;
+
+        document.getElementById("sentimentScores").textContent =
+            JSON.stringify(
+                analysis.sentiment.confidence_scores,
+                null,
+                2
+            );
+
+
+        // Written analysis summary
+
+        document.getElementById("summary").textContent =
+            data.summary;
+
+
+        // Lecture summary
+
+        const materials = data.study_materials;
+
+        document.getElementById("lectureSummary").textContent =
+            materials.lecture_summary;
+        // Azure Lecture Summary
+
+        // Azure Summary
+        document.getElementById("azureSummary").textContent =
+            data.azure_summary || "No summary available.";
+        // Action Items
+        const actionItemsContainer =
+            document.getElementById("actionItems");
+        actionItemsContainer.replaceChildren();
+        if (
+            data.action_items &&
+            data.action_items.length > 0
+        ) {
+            data.action_items.forEach(item => {
+                const paragraph = document.createElement("p");
+                paragraph.textContent = "• " + item;
+                actionItemsContainer.appendChild(paragraph);
+            });
+        } else {
+            actionItemsContainer.textContent = "None";
+        }
+
+const audioPlayer = document.getElementById("summaryAudio");
+
+const audioVoice = document.getElementById("audioVoice");
+
+// Check whether Azure returned generated audio
+
+if (
+    data.summary_audio &&
+    data.summary_audio.audio_base64
+) {
+
+    // Convert Base64 MP3 into a browser-playable audio URL
+
+    audioPlayer.src =
+        "data:" +
+        data.summary_audio.mime_type +
+        ";base64," +
+        data.summary_audio.audio_base64;
+
+    audioPlayer.load();
+
+    audioVoice.textContent =
+        "Voice: " +
+        data.summary_audio.voice +
+        " | Format: " +
+        data.summary_audio.format;
+
+} else {
+
+    audioPlayer.removeAttribute("src");
+
+    audioPlayer.load();
+
+    audioVoice.textContent =
+        "Audio summary is currently unavailable.";
+
+}
+
+
+
+
+        // Structured notes
+
+        const notesContainer = document.getElementById("notes");
+
+        notesContainer.replaceChildren();
+
+        materials.structured_notes.forEach(note => {
+
+            const heading = document.createElement("h3");
+            heading.textContent = note.topic;
+
+            notesContainer.appendChild(heading);
+
+            note.details.forEach(detail => {
+
+                const paragraph = document.createElement("p");
+                paragraph.textContent = detail;
+
+                notesContainer.appendChild(paragraph);
+
+            });
+
+        });
+
+
+        // Glossary
+
+        const glossaryContainer =
+            document.getElementById("glossary");
+
+        glossaryContainer.replaceChildren();
+
+        materials.glossary.forEach(item => {
+
+            const paragraph = document.createElement("p");
+
+            paragraph.textContent =
+                item.term + ": " +
+                (item.context || "No context available");
+
+            glossaryContainer.appendChild(paragraph);
+
+        });
+
+
+        // Quiz questions
+
+        const quizContainer = document.getElementById("quiz");
+
+        quizContainer.replaceChildren();
+
+        materials.quiz_questions.forEach((item, index) => {
+
+            const question = document.createElement("p");
+
+            question.textContent =
+                (index + 1) + ". " + item.question +
+                " Answer: " + item.answer;
+
+            quizContainer.appendChild(question);
+
+        });
+
+
+        // Metrics
+
+        document.getElementById("metrics").textContent =
+            "Unique key terms: " +
+            data.metrics.unique_key_terms +
+            " | Audio duration: " +
+            data.metrics.audio_duration_minutes +
+            " minutes | Key terms per minute: " +
+            data.metrics.key_terms_per_minute;
+
+    }
+
+</script>
+
+</body>
+</html>

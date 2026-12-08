@@ -1,0 +1,353 @@
+
+/* --------------------------------
+   GENERAL STYLING
+-------------------------------- */
+
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    font-family: Arial, sans-serif;
+    background: #f4f6fb;
+    color: #263247;
+    line-height: 1.6;
+}
+
+.container {
+    width: 90%;
+    max-width: 1100px;
+    margin: 40px auto;
+}
+
+header {
+    text-align: center;
+    margin-bottom: 35px;
+}
+
+header h1 {
+    font-size: 32px;
+    color: #243b64;
+}
+
+header p {
+    color: #69778c;
+    margin-top: 8px;
+}
+
+/* --------------------------------
+   MAIN PANELS
+-------------------------------- */
+
+.panel {
+    background: white;
+    padding: 25px;
+    margin-bottom: 25px;
+    border-radius: 12px;
+    box-shadow: 0 3px 12px rgba(0,0,0,0.06);
+}
+
+.panel h2 {
+    color: #243b64;
+    margin-bottom: 15px;
+    font-size: 21px;
+}
+
+.panel h3 {
+    margin: 18px 0 10px;
+    color: #344767;
+}
+
+/* --------------------------------
+   BUTTONS
+-------------------------------- */
+
+button {
+    border: none;
+    padding: 12px 20px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: bold;
+    transition: 0.2s;
+    margin: 5px 5px 5px 0;
+}
+
+button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.primary-btn {
+    background: #315fbd;
+    color: white;
+}
+
+.primary-btn:hover:not(:disabled) {
+    background: #244b99;
+}
+
+.record-btn {
+    background: #e64b5d;
+    color: white;
+}
+
+.record-btn:hover:not(:disabled) {
+    background: #c93649;
+}
+
+.stop-btn {
+    background: #424f65;
+    color: white;
+}
+
+.stop-btn:hover:not(:disabled) {
+    background: #303b50;
+}
+
+/* --------------------------------
+   AUDIO UPLOAD
+-------------------------------- */
+
+input[type="file"] {
+    display: block;
+    margin: 15px 0;
+    padding: 10px;
+    width: 100%;
+    border: 1px solid #dce2ec;
+    border-radius: 7px;
+}
+
+audio {
+    width: 100%;
+    margin-top: 15px;
+}
+
+/* --------------------------------
+   AUDIO RECORDING PREVIEW
+-------------------------------- */
+
+#audioPreview {
+    width: 100%;
+    margin-top: 15px;
+}
+
+/* --------------------------------
+   AZURE NEURAL TEXT-TO-SPEECH
+-------------------------------- */
+
+.tts-section {
+    background: #f0f5ff;
+    border: 1px solid #d9e5fa;
+    padding: 22px;
+    border-radius: 10px;
+    margin-top: 20px;
+}
+
+.tts-section h2 {
+    color: #243b64;
+    margin-bottom: 10px;
+}
+
+.tts-section p {
+    color: #69778c;
+    margin-bottom: 12px;
+}
+
+#ttsContainer {
+    display: none;
+    margin-top: 20px;
+}
+
+#ttsPlayer {
+    display: block;
+    width: 100%;
+    margin-top: 15px;
+    border-radius: 8px;
+}
+
+.tts-description {
+    font-size: 14px;
+    color: #69778c;
+    margin-top: 8px;
+}
+
+.tts-label {
+    display: inline-block;
+    background: #dce8fa;
+    color: #234b80;
+    padding: 5px 12px;
+    border-radius: 15px;
+    font-size: 12px;
+    font-weight: bold;
+    margin-bottom: 12px;
+}
+
+/* --------------------------------
+   STATUS MESSAGES
+-------------------------------- */
+
+.status {
+    margin-top: 15px;
+    padding: 12px;
+    border-radius: 7px;
+    background: #eef2f8;
+    color: #344767;
+    display: none;
+}
+
+.status.error {
+    display: block;
+    background: #fdebec;
+    color: #b42332;
+}
+
+.status.success {
+    display: block;
+    background: #e8f7ed;
+    color: #237443;
+}
+
+/* --------------------------------
+   RESULTS
+-------------------------------- */
+
+.result-section {
+    margin-top: 20px;
+}
+
+.result-box {
+    background: #f7f9fc;
+    padding: 15px;
+    border-radius: 8px;
+    margin-top: 10px;
+    overflow-wrap: anywhere;
+}
+
+.result-box p {
+    white-space: pre-wrap;
+}
+
+.tag-container {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.tag {
+    background: #e3ecff;
+    color: #2853a1;
+    padding: 6px 12px;
+    border-radius: 20px;
+    font-size: 13px;
+}
+
+/* --------------------------------
+   ENTITY TABLE
+-------------------------------- */
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 12px;
+}
+
+th, td {
+    padding: 12px;
+    text-align: left;
+    border-bottom: 1px solid #e5e9f0;
+}
+
+th {
+    background: #edf2fa;
+    color: #344767;
+}
+
+td {
+    font-size: 14px;
+}
+
+/* --------------------------------
+   METRICS
+-------------------------------- */
+
+.metrics {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 15px;
+    margin-top: 15px;
+}
+
+.metric-card {
+    background: #edf3ff;
+    padding: 18px;
+    border-radius: 9px;
+    text-align: center;
+}
+
+.metric-card strong {
+    display: block;
+    font-size: 23px;
+    color: #315fbd;
+}
+
+.metric-card span {
+    font-size: 13px;
+    color: #69778c;
+}
+
+/* --------------------------------
+   HIDDEN RESULTS
+-------------------------------- */
+
+#results {
+    display: none;
+}
+
+/* --------------------------------
+   RESPONSIVE DESIGN
+-------------------------------- */
+
+@media (max-width: 650px) {
+
+    .container {
+        width: 94%;
+        margin: 20px auto;
+    }
+
+    .panel {
+        padding: 18px;
+    }
+
+    .metrics {
+        grid-template-columns: 1fr;
+    }
+
+    table {
+        font-size: 12px;
+    }
+
+    th, td {
+        padding: 8px;
+    }
+
+    header h1 {
+        font-size: 25px;
+    }
+
+    .tts-section {
+        padding: 16px;
+    }
+
+    button {
+        width: 100%;
+        margin: 5px 0;
+    }
+
+    audio {
+        width: 100%;
+    }
+}
